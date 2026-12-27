@@ -306,6 +306,10 @@ export const updateExpense = asyncHandler(async (req: Request, res: Response) =>
     throw new AppError('Invalid expense id.', 400, 'INVALID_ID');
   }
 
+  if (trip.status === 'CLOSED') {
+    throw new AppError('Cannot edit expenses on a closed trip.', 400, 'TRIP_CLOSED');
+  }
+
   const expense = await ExpenseModel.findOne({
     _id: expenseId,
     tripId: trip._id,
@@ -647,6 +651,14 @@ export const approveOrConfirmExpense = asyncHandler(async (req: Request, res: Re
     throw new AppError('Invalid expense id.', 400, 'INVALID_ID');
   }
 
+  if (trip.status === 'CLOSED') {
+    throw new AppError(
+      'Cannot approve or reject expenses on a closed trip.',
+      400,
+      'TRIP_CLOSED'
+    );
+  }
+
   const parsed = approveExpenseSchema.parse(req.body);
 
   const expense = await ExpenseModel.findOne({
@@ -860,6 +872,10 @@ export const softDeleteExpense = asyncHandler(async (req: Request, res: Response
 
   if (!mongoose.isValidObjectId(expenseId)) {
     throw new AppError('Invalid expense id.', 400, 'INVALID_ID');
+  }
+
+  if (trip.status === 'CLOSED') {
+    throw new AppError('Cannot delete expenses from a closed trip.', 400, 'TRIP_CLOSED');
   }
 
   const expense = await ExpenseModel.findOne({
