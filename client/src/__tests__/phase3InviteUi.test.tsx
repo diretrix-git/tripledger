@@ -22,6 +22,9 @@ function LocationSearchProbe() {
   return <div data-testid="invite-router-search">{loc.search}</div>;
 }
 
+const futureExpiresAt = (daysFromNow = 7) =>
+  new Date(Date.now() + daysFromNow * 24 * 60 * 60 * 1000).toISOString();
+
 function makeUser(overrides: Partial<AuthUser> = {}): AuthUser {
   return {
     id: 'user-1',
@@ -126,7 +129,7 @@ describe('Phase 3 UI: Guest PARTICIPANT restriction, organizer-only invite manag
         intendedEmail: 'bina@example.com',
         grantedRole: 'ORGANIZER',
         requireVerifiedEmail: true,
-        expiresAt: '2026-12-01T00:00:00.000Z',
+        expiresAt: futureExpiresAt(),
         usedAt: null,
         revokedAt: null,
         createdAt: '2026-11-16T06:00:00.000Z',
@@ -182,7 +185,7 @@ describe('Phase 3 UI: Guest PARTICIPANT restriction, organizer-only invite manag
             intendedEmail: 'bina@example.com',
             grantedRole: 'ORGANIZER',
             requireVerifiedEmail: true,
-            expiresAt: '2026-12-01T00:00:00.000Z',
+            expiresAt: futureExpiresAt(),
             usedAt: null,
             revokedAt: null,
             createdAt: '2026-11-16T07:00:00.000Z',
@@ -441,7 +444,7 @@ describe('Phase 3 UI: Guest PARTICIPANT restriction, organizer-only invite manag
                   grantedRole: 'ORGANIZER',
                   intendedEmail: 'bina@example.com',
                   requireVerifiedEmail: true,
-                  expiresAt: '2026-12-01T00:00:00.000Z',
+                  expiresAt: futureExpiresAt(),
                 },
               ],
             },
@@ -1378,7 +1381,7 @@ describe('Phase 3 UI: Guest PARTICIPANT restriction, organizer-only invite manag
               intendedEmail: 'bina@example.com',
               grantedRole: 'ORGANIZER',
               requireVerifiedEmail: true,
-              expiresAt: '2026-12-01T00:00:00.000Z',
+              expiresAt: futureExpiresAt(),
               usedAt: null,
               revokedAt: null,
               createdAt: '2026-11-18T00:00:00.000Z',
@@ -1457,7 +1460,7 @@ describe('Phase 3 UI: Guest PARTICIPANT restriction, organizer-only invite manag
         intendedEmail: 'bina@example.com',
         grantedRole: 'PARTICIPANT',
         requireVerifiedEmail: true,
-        expiresAt: '2026-12-01T00:00:00.000Z',
+        expiresAt: futureExpiresAt(),
         usedAt: null,
         revokedAt: null,
         createdAt: '2026-11-18T00:00:00.000Z',
