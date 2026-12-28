@@ -61,6 +61,14 @@ export interface ExpenseRecord {
     ratePerUnitPaisa: number;
     unitCount: number;
   };
+  /**
+   * Persisted split configuration that cannot be reconstructed from ExpenseShare rows alone
+   * (currently only PER_FAMILY). Used to preserve configuration when an amount is re-scaled.
+   */
+  splitConfig?: {
+    includedFamilyIds?: string[];
+    familyWeights?: Array<{ familyId: string; weight?: number }>;
+  };
   splitMethod: SplitMethod;
   paymentMethod: PaymentMethod;
   approvalStatus: ExpenseApprovalStatus;
@@ -155,8 +163,59 @@ export interface TripSummaryEntity {
   budgetPaisa?: number;
   startDate?: string;
   endDate?: string;
-  inviteCode: string;
+  /** Visible to ORGANIZER responses only; omitted for non-organizer participants. */
+  inviteCode?: string;
+  inviteEnabled?: boolean;
+  inviteExpiresAt?: string | null;
+  inviteCodeRotatedAt?: string | null;
+  defaultInviteRole?: 'PARTICIPANT';
   shareToken: string;
   shareEnabled: boolean;
   checklist: ChecklistItem[];
+}
+
+export interface AuthUserEntity {
+  id: string;
+  name: string;
+  email: string;
+  emailVerified: boolean;
+  emailVerifiedAt?: string | null;
+  phone?: string;
+  defaultCurrency: string;
+}
+
+export interface ParticipantInviteEntity {
+  id: string;
+  tripId: string;
+  participantId: string;
+  intendedEmail: string | null;
+  grantedRole: TripRole;
+  requireVerifiedEmail: boolean;
+  expiresAt: string;
+  usedAt: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+}
+
+export interface PendingParticipantInviteEntity {
+  id: string;
+  tripId: string;
+  tripName: string;
+  tripMode: TripMode;
+  participantId: string;
+  participantName: string;
+  grantedRole: TripRole;
+  intendedEmail: string;
+  requireVerifiedEmail: boolean;
+  expiresAt: string;
+}
+
+export interface CreateParticipantInviteResponse {
+  invite: ParticipantInviteEntity;
+  rawToken: string;
+  claimUrl: string;
+  emailDelivery: {
+    sent: boolean;
+    provider?: string;
+  };
 }

@@ -1,22 +1,52 @@
-import React, { useState } from 'react';
+import React, { useContext, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { apiRequest } from '../api/client.js';
-import { useAuthStore, type AuthUser } from '../stores/authStore.js';
+import { QueryClientContext } from '@tanstack/react-query';
+import { ApiClientError, apiRequest } from '../api/client.js';
+import { clearAuthQueryCache } from '../hooks/useAuthCacheIsolation.js';
+import {
+  captureAuthSessionSnapshot,
+  isSameAuthSession,
+  useAuthStore,
+  type AuthUser,
+} from '../stores/authStore.js';
 
 export function AuthPage({ mode }: { mode: 'login' | 'register' }): React.ReactElement {
   const navigate = useNavigate();
+  const queryClient = useContext(QueryClientContext);
   const setAuth = useAuthStore((s) => s.setAuth);
+  const sessionGeneration = useAuthStore((s) => s.sessionGeneration);
+  const isMountedRef = useRef(true);
+  const prevGenerationRef = useRef(sessionGeneration);
 
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [phone, setPhone] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (prevGenerationRef.current !== sessionGeneration) {
+      prevGenerationRef.current = sessionGeneration;
+      setError(null);
+      setNotice(null);
+      setLoading(false);
+    }
+  }, [sessionGeneration]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const startSession = captureAuthSessionSnapshot();
     setError(null);
+    setNotice(null);
     setLoading(true);
 
     try {
@@ -30,17 +60,51 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): React.ReactE
         user: AuthUser;
         accessToken: string;
         refreshToken: string;
+        emailVerificationSent?: boolean;
       }>(endpoint, {
         method: 'POST',
         body: JSON.stringify(body),
       });
 
+      if (!isMountedRef.current) {
+        return;
+      }
+
+      if (!isSameAuthSession(startSession)) {
+        setError(
+          'Your signed-in session changed in another tab while this request was in flight. Please submit again if you still want to switch accounts.'
+        );
+        return;
+      }
+
+      clearAuthQueryCache(queryClient);
       setAuth(data.user, data.accessToken, data.refreshToken);
+      prevGenerationRef.current = useAuthStore.getState().sessionGeneration;
+
+      if (mode === 'register' && data.emailVerificationSent === false) {
+        setNotice(
+          'Your account was created and you are signed in, but the verification email could not be sent right now. You can continue using TripLedger and resend verification from Settings.'
+        );
+        navigate('/', { state: { emailVerificationSent: false } });
+        return;
+      }
+
       navigate('/');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication failed');
+      if (!isMountedRef.current || !isSameAuthSession(startSession)) {
+        return;
+      }
+      if (err instanceof ApiClientError && err.code === 'EMAIL_DELIVERY_FAILED') {
+        setError(
+          'Your account was created, but sending the verification email failed. Please sign in and resend verification from Settings.'
+        );
+      } else {
+        setError(err instanceof Error ? err.message : 'Authentication failed');
+      }
     } finally {
-      setLoading(false);
+      if (isMountedRef.current && isSameAuthSession(startSession)) {
+        setLoading(false);
+      }
     }
   };
 
@@ -68,6 +132,15 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): React.ReactE
               className="mb-4 rounded-xl bg-rose-50 border border-rose-200 p-3 text-xs font-medium text-rose-700"
             >
               {error}
+            </div>
+          )}
+
+          {notice && (
+            <div
+              role="status"
+              className="mb-4 rounded-xl bg-amber-50 border border-amber-200 p-3 text-xs font-medium text-amber-800"
+            >
+              {notice}
             </div>
           )}
 

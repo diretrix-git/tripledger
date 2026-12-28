@@ -23,6 +23,10 @@ export interface IExpense extends Document {
     ratePerUnitPaisa: number;
     unitCount: number;
   };
+  splitConfig?: {
+    includedFamilyIds?: string[];
+    familyWeights?: Array<{ familyId: string; weight?: number }>;
+  };
   splitMethod: SplitMethod;
   paymentMethod: PaymentMethod;
   approvalStatus: ExpenseApprovalStatus;
@@ -30,6 +34,7 @@ export interface IExpense extends Document {
   createdByParticipantId: mongoose.Types.ObjectId;
   approvedByParticipantId?: mongoose.Types.ObjectId | null;
   clientMutationId?: string;
+  idempotencyHash?: string;
   isDeleted: boolean;
   deletedAt?: Date | null;
   createdAt: Date;
@@ -57,6 +62,24 @@ const expenseSchema = new Schema<IExpense>(
       ratePerUnitPaisa: { type: Number },
       unitCount: { type: Number },
     },
+    splitConfig: {
+      type: new Schema(
+        {
+          includedFamilyIds: { type: [String], default: undefined },
+          familyWeights: {
+            type: [
+              new Schema(
+                { familyId: { type: String, required: true }, weight: { type: Number } },
+                { _id: false }
+              ),
+            ],
+            default: undefined,
+          },
+        },
+        { _id: false }
+      ),
+      default: undefined,
+    },
     splitMethod: { type: String, enum: SPLIT_METHODS, required: true },
     paymentMethod: { type: String, enum: PAYMENT_METHODS, default: 'CASH' },
     approvalStatus: {
@@ -76,16 +99,25 @@ const expenseSchema = new Schema<IExpense>(
       default: null,
     },
     clientMutationId: { type: String, trim: true },
+    idempotencyHash: { type: String },
     isDeleted: { type: Boolean, default: false },
     deletedAt: { type: Date, default: null },
   },
   { timestamps: true }
 );
 
+export const EXPENSE_MUTATION_ID_INDEX_NAME = 'tripId_1_clientMutationId_partial_unique';
+
 expenseSchema.index({ tripId: 1, isDeleted: 1, incurredAt: -1 });
 expenseSchema.index(
   { tripId: 1, clientMutationId: 1 },
-  { unique: true, sparse: true }
+  {
+    name: EXPENSE_MUTATION_ID_INDEX_NAME,
+    unique: true,
+    // Partial index (unlike compound sparse: true) skips documents when clientMutationId is
+    // omitted, null, or empty even though tripId is always present.
+    partialFilterExpression: { clientMutationId: { $type: 'string', $gt: '' } },
+  }
 );
 
 export const ExpenseModel = mongoose.model<IExpense>('Expense', expenseSchema);

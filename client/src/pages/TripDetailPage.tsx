@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -7,6 +7,7 @@ import {
   Copy,
   Download,
   FileSpreadsheet,
+  KeyRound,
   Package,
   Plus,
   Share2,
@@ -18,8 +19,10 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  DEFAULT_PARTICIPANT_INVITE_TTL_HOURS,
   EXPENSE_CATEGORY_LABELS,
   formatPaisaToNPR,
+  isPrivilegedTripRole,
   MEMBER_TYPES,
   nprToPaisa,
   paisaToNprString,
@@ -27,6 +30,7 @@ import {
   PAYMENT_METHOD_LABELS,
   TRIP_ROLES,
   type ChecklistItem,
+  type CreateParticipantInviteResponse,
   type ExpenseCategory,
   type ExpenseRecord,
   type FamilyBalanceSummary,
@@ -34,6 +38,7 @@ import {
   type IndividualBalanceSummary,
   type MemberType,
   type ParticipantEntity,
+  type ParticipantInviteEntity,
   type PaymentMethod,
   type SettlementMode,
   type SettlementRecord,
@@ -41,12 +46,13 @@ import {
   type TripRole,
   type TripSummaryEntity,
 } from '@tripledger/shared';
-import { apiRequest } from '../api/client.js';
+import { ApiClientError, apiRequest } from '../api/client.js';
 import { QuickAddExpenseModal } from '../components/expenses/QuickAddExpenseModal.js';
 import {
   exportTripReportToExcel,
   exportTripReportToPDF,
 } from '../utils/exportReport.js';
+import { useAuthStore } from '../stores/authStore.js';
 import { useOfflineQueueStore } from '../stores/offlineQueueStore.js';
 
 interface TripDetailResponse {
@@ -78,8 +84,24 @@ interface TripDetailResponse {
 export function TripDetailPage(): React.ReactElement {
   const { tripId } = useParams<{ tripId: string }>();
   const queryClient = useQueryClient();
-  const offlineQueue = useOfflineQueueStore((s) =>
-    s.queue.filter((q) => q.tripId === tripId)
+  const currentUser = useAuthStore((s) => s.user);
+  const accessToken = useAuthStore((s) => s.accessToken);
+  const sessionGeneration = useAuthStore((s) => s.sessionGeneration);
+  const tripEpochRef = useRef(0);
+  const lastTripIdRef = useRef(tripId);
+  if (lastTripIdRef.current !== tripId) {
+    lastTripIdRef.current = tripId;
+    tripEpochRef.current += 1;
+  }
+  const activeContextRef = useRef({ tripId, sessionGeneration });
+  activeContextRef.current = { tripId, sessionGeneration };
+  const allOfflineQueue = useOfflineQueueStore((s) => s.queue);
+  const offlineQueue = useMemo(
+    () =>
+      allOfflineQueue.filter(
+        (q) => q.tripId === tripId && Boolean(currentUser?.id) && q.userId === currentUser?.id
+      ),
+    [allOfflineQueue, currentUser?.id, tripId]
   );
 
   const [activeTab, setActiveTab] = useState<
@@ -89,13 +111,27 @@ export function TripDetailPage(): React.ReactElement {
   const [copiedBanner, setCopiedBanner] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  // Add Participant state
+  // Add Participant state (guests are strictly restricted to PARTICIPANT)
   const [newParticipantName, setNewParticipantName] = useState('');
   const [newParticipantEmail, setNewParticipantEmail] = useState('');
-  const [newParticipantRole, setNewParticipantRole] = useState<TripRole>('PARTICIPANT');
   const [newParticipantType, setNewParticipantType] = useState<MemberType>('ADULT');
   const [newParticipantFamilyId, setNewParticipantFamilyId] = useState('');
   const [newParticipantWeight, setNewParticipantWeight] = useState('1');
+
+  // Organizer Role Invitations state
+  const [inviteParticipantId, setInviteParticipantId] = useState('');
+  const [inviteRole, setInviteRole] = useState<TripRole>('ORGANIZER');
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteTtlHours, setInviteTtlHours] = useState<number>(DEFAULT_PARTICIPANT_INVITE_TTL_HOURS);
+  const [issuingInvite, setIssuingInvite] = useState(false);
+  const [issuedInviteSecret, setIssuedInviteSecret] = useState<{
+    participantName: string;
+    grantedRole: TripRole;
+    intendedEmail: string | null;
+    claimUrl: string;
+    rawToken: string;
+    emailSent: boolean;
+  } | null>(null);
 
   // Add Family state
   const [newFamilyName, setNewFamilyName] = useState('');
@@ -109,10 +145,41 @@ export function TripDetailPage(): React.ReactElement {
   const [settleMethod, setSettleMethod] = useState<PaymentMethod>('ESEWA');
   const [settleNote, setSettleNote] = useState('');
 
+  useEffect(() => {
+    setActiveTab('OVERVIEW');
+    setShowAddExpense(false);
+    setCopiedBanner(null);
+    setActionError(null);
+    setNewParticipantName('');
+    setNewParticipantEmail('');
+    setNewParticipantType('ADULT');
+    setNewParticipantFamilyId('');
+    setNewParticipantWeight('1');
+    setInviteParticipantId('');
+    setInviteRole('ORGANIZER');
+    setInviteEmail('');
+    setIssuingInvite(false);
+    setIssuedInviteSecret(null);
+    setNewFamilyName('');
+    setNewFamilyRepId('');
+    setSettlementViewMode('INDIVIDUAL');
+    setSettleFromId('');
+    setSettleToId('');
+    setSettleAmountNpr('');
+    setSettleMethod('ESEWA');
+    setSettleNote('');
+  }, [tripId, sessionGeneration]);
+
   const { data, isLoading, error } = useQuery({
-    queryKey: ['trip', tripId],
+    queryKey: ['trip', tripId, currentUser?.id ?? null],
     queryFn: () => apiRequest<TripDetailResponse>(`/trips/${tripId}`),
-    enabled: Boolean(tripId),
+    enabled: Boolean(tripId && accessToken),
+  });
+
+  const invitesQuery = useQuery({
+    queryKey: ['trip-invites', tripId, currentUser?.id ?? null],
+    queryFn: () => apiRequest<{ invites: ParticipantInviteEntity[] }>(`/trips/${tripId}/invites`),
+    enabled: Boolean(tripId && accessToken && data?.myParticipant?.role === 'ORGANIZER'),
   });
 
   if (isLoading) {
@@ -145,60 +212,219 @@ export function TripDetailPage(): React.ReactElement {
   } = data;
 
   const isOrganizer = myParticipant.role === 'ORGANIZER';
+  const myParticipantRecord = participants.find((p) => p.id === myParticipant.id);
   const canAddExpense =
     trip.status !== 'CLOSED' &&
     ['ORGANIZER', 'CONTRIBUTOR', 'FAMILY_REP'].includes(myParticipant.role);
 
+  const activeParticipants = participants.filter((p) => p.isActive);
+  const participantMap = new Map(participants.map((p) => [p.id, p]));
+  const familyMap = new Map(families.map((f) => [f.id, f]));
   const participantNameMap = new Map(participants.map((p) => [p.id, p.name]));
   const familyNameMap = new Map(families.map((f) => [f.id, f.name]));
 
   const copyToClipboard = (text: string, label: string) => {
-    void navigator.clipboard.writeText(text);
+    const fallbackCopy = () => {
+      if (typeof document === 'undefined') return;
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      try {
+        textarea.select();
+        document.execCommand('copy');
+      } catch {
+        // ignore fallback copy errors
+      } finally {
+        document.body.removeChild(textarea);
+      }
+    };
+
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === 'function'
+    ) {
+      void navigator.clipboard.writeText(text).catch(() => {
+        fallbackCopy();
+      });
+    } else {
+      fallbackCopy();
+    }
     setCopiedBanner(label);
     setTimeout(() => setCopiedBanner(null), 2500);
   };
 
-  const handleAddParticipant = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const runScopedTripMutation = async <T,>(opts: {
+    action: () => Promise<T>;
+    onSuccess?: (result: T) => void;
+    invalidateKeys?: readonly unknown[][];
+    fallbackErrorMessage: string;
+    onError?: (err: unknown) => string;
+    onFinallySameContext?: () => void;
+  }) => {
+    const startTripId = tripId;
+    const startEpoch = tripEpochRef.current;
+    const startGeneration = useAuthStore.getState().sessionGeneration;
+    const isSameContext = () => {
+      const current = activeContextRef.current;
+      return (
+        current.tripId === startTripId &&
+        tripEpochRef.current === startEpoch &&
+        current.sessionGeneration === startGeneration &&
+        useAuthStore.getState().sessionGeneration === startGeneration
+      );
+    };
+
     setActionError(null);
     try {
-      await apiRequest(`/trips/${trip.id}/participants`, {
-        method: 'POST',
-        body: JSON.stringify({
-          name: newParticipantName,
-          email: newParticipantEmail || undefined,
-          role: newParticipantRole,
-          memberType: newParticipantType,
-          familyId: newParticipantFamilyId || null,
-          defaultWeight: Number.parseFloat(newParticipantWeight) || 1,
-        }),
-      });
-      setNewParticipantName('');
-      setNewParticipantEmail('');
-      await queryClient.invalidateQueries({ queryKey: ['trip', trip.id] });
+      const result = await opts.action();
+      if (isSameContext()) {
+        opts.onSuccess?.(result);
+      }
+      if (
+        opts.invalidateKeys &&
+        useAuthStore.getState().sessionGeneration === startGeneration
+      ) {
+        await Promise.all(
+          opts.invalidateKeys.map((queryKey) => queryClient.invalidateQueries({ queryKey }))
+        );
+      }
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed to add participant');
+      if (isSameContext()) {
+        const message = opts.onError
+          ? opts.onError(err)
+          : err instanceof Error
+            ? err.message
+            : opts.fallbackErrorMessage;
+        setActionError(message);
+      }
+      if (
+        err instanceof ApiClientError &&
+        err.code === 'EMAIL_DELIVERY_FAILED' &&
+        opts.invalidateKeys &&
+        useAuthStore.getState().sessionGeneration === startGeneration
+      ) {
+        await Promise.all(
+          opts.invalidateKeys.map((queryKey) => queryClient.invalidateQueries({ queryKey }))
+        );
+      }
+    } finally {
+      if (isSameContext()) {
+        opts.onFinallySameContext?.();
+      }
     }
+  };
+
+  const handleAddParticipant = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const requestTripId = trip.id;
+    await runScopedTripMutation({
+      action: () =>
+        apiRequest(`/trips/${requestTripId}/participants`, {
+          method: 'POST',
+          body: JSON.stringify({
+            name: newParticipantName,
+            email: newParticipantEmail || undefined,
+            role: 'PARTICIPANT',
+            memberType: newParticipantType,
+            familyId: newParticipantFamilyId || null,
+            defaultWeight: Number.parseFloat(newParticipantWeight) || 1,
+          }),
+        }),
+      onSuccess: () => {
+        setNewParticipantName('');
+        setNewParticipantEmail('');
+      },
+      invalidateKeys: [['trip', requestTripId]],
+      fallbackErrorMessage: 'Failed to add participant',
+    });
+  };
+
+  const handleIssueParticipantInvite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inviteParticipantId) {
+      setActionError('Select a participant to issue an invitation for.');
+      return;
+    }
+    if (isPrivilegedTripRole(inviteRole) && !inviteEmail.trim()) {
+      setActionError(`An intended email address is required for ${inviteRole} invitations.`);
+      return;
+    }
+
+    const requestTripId = trip.id;
+    const participantNames = new Map(participantNameMap);
+    setIssuingInvite(true);
+    await runScopedTripMutation({
+      action: () =>
+        apiRequest<CreateParticipantInviteResponse>(
+          `/trips/${requestTripId}/participants/${inviteParticipantId}/invites`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              grantedRole: inviteRole,
+              intendedEmail: inviteEmail.trim() || undefined,
+              expiresInHours: inviteTtlHours,
+            }),
+          }
+        ),
+      onSuccess: (res) => {
+        setIssuedInviteSecret({
+          participantName: participantNames.get(res.invite.participantId) ?? 'Participant',
+          grantedRole: res.invite.grantedRole,
+          intendedEmail: res.invite.intendedEmail,
+          claimUrl: res.claimUrl,
+          rawToken: res.rawToken,
+          emailSent: Boolean(res.emailDelivery?.sent),
+        });
+        setInviteEmail('');
+      },
+      invalidateKeys: [['trip-invites', requestTripId]],
+      fallbackErrorMessage: 'Failed to issue invitation',
+      onError: (err) => {
+        if (err instanceof ApiClientError && err.code === 'EMAIL_DELIVERY_FAILED') {
+          return `Email delivery failed (${err.message}). This invitation and any prior pending invitation for this participant are now revoked; issue a new invitation to retry.`;
+        }
+        return err instanceof Error ? err.message : 'Failed to issue invitation';
+      },
+      onFinallySameContext: () => {
+        setIssuingInvite(false);
+      },
+    });
+  };
+
+  const handleRevokeInvite = async (inviteId: string) => {
+    const requestTripId = trip.id;
+    await runScopedTripMutation({
+      action: () =>
+        apiRequest(`/trips/${requestTripId}/invites/${inviteId}/revoke`, { method: 'POST' }),
+      invalidateKeys: [['trip-invites', requestTripId]],
+      fallbackErrorMessage: 'Failed to revoke invitation',
+    });
   };
 
   const handleAddFamily = async (e: React.FormEvent) => {
     e.preventDefault();
-    setActionError(null);
-    try {
-      await apiRequest(`/trips/${trip.id}/families`, {
-        method: 'POST',
-        body: JSON.stringify({
-          name: newFamilyName,
-          representativeId: newFamilyRepId || null,
-          defaultWeight: 1,
+    const requestTripId = trip.id;
+    await runScopedTripMutation({
+      action: () =>
+        apiRequest(`/trips/${requestTripId}/families`, {
+          method: 'POST',
+          body: JSON.stringify({
+            name: newFamilyName,
+            representativeId: newFamilyRepId || null,
+            defaultWeight: 1,
+          }),
         }),
-      });
-      setNewFamilyName('');
-      setNewFamilyRepId('');
-      await queryClient.invalidateQueries({ queryKey: ['trip', trip.id] });
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed to create family group');
-    }
+      onSuccess: () => {
+        setNewFamilyName('');
+        setNewFamilyRepId('');
+      },
+      invalidateKeys: [['trip', requestTripId]],
+      fallbackErrorMessage: 'Failed to create family group',
+    });
   };
 
   const handleApproveExpense = async (
@@ -206,57 +432,67 @@ export function TripDetailPage(): React.ReactElement {
     approvalStatus: 'APPROVED' | 'REJECTED',
     actualAmountPaisa?: number
   ) => {
-    setActionError(null);
-    try {
-      await apiRequest(`/trips/${trip.id}/expenses/${expenseId}/approve`, {
-        method: 'POST',
-        body: JSON.stringify({ approvalStatus, actualAmountPaisa }),
-      });
-      await queryClient.invalidateQueries({ queryKey: ['trip', trip.id] });
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed to update expense status');
-    }
+    const requestTripId = trip.id;
+    await runScopedTripMutation({
+      action: () =>
+        apiRequest(`/trips/${requestTripId}/expenses/${expenseId}/approve`, {
+          method: 'POST',
+          body: JSON.stringify({ approvalStatus, actualAmountPaisa }),
+        }),
+      invalidateKeys: [['trip', requestTripId]],
+      fallbackErrorMessage: 'Failed to update expense status',
+    });
   };
 
   const handleDeleteExpense = async (expenseId: string) => {
-    setActionError(null);
-    try {
-      await apiRequest(`/trips/${trip.id}/expenses/${expenseId}`, {
-        method: 'DELETE',
-      });
-      await queryClient.invalidateQueries({ queryKey: ['trip', trip.id] });
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed to remove expense');
-    }
+    const requestTripId = trip.id;
+    await runScopedTripMutation({
+      action: () =>
+        apiRequest(`/trips/${requestTripId}/expenses/${expenseId}`, {
+          method: 'DELETE',
+        }),
+      invalidateKeys: [['trip', requestTripId]],
+      fallbackErrorMessage: 'Failed to remove expense',
+    });
   };
 
   const handleRecordSettlement = async (e: React.FormEvent) => {
     e.preventDefault();
-    setActionError(null);
-    try {
-      const amountPaisa = nprToPaisa(settleAmountNpr);
-      await apiRequest(`/trips/${trip.id}/settlements`, {
-        method: 'POST',
-        body: JSON.stringify({
-          settlementMode: settlementViewMode,
-          fromParticipantId: settleFromId,
-          toParticipantId: settleToId,
-          amountPaisa,
-          paymentMethod: settleMethod,
-          status: isOrganizer ? 'CONFIRMED' : 'REPORTED',
-          referenceNote: settleNote || undefined,
-        }),
-      });
-      setSettleAmountNpr('');
-      setSettleNote('');
-      await queryClient.invalidateQueries({ queryKey: ['trip', trip.id] });
-      await queryClient.invalidateQueries({ queryKey: ['dashboard'] });
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed to record settlement');
+    if (trip.status === 'CLOSED') {
+      return;
     }
+    const requestTripId = trip.id;
+    const settlementMode = trip.mode === 'FAMILY' ? settlementViewMode : 'INDIVIDUAL';
+    await runScopedTripMutation({
+      action: async () => {
+        const amountPaisa = nprToPaisa(settleAmountNpr);
+        return apiRequest(`/trips/${requestTripId}/settlements`, {
+          method: 'POST',
+          body: JSON.stringify({
+            settlementMode,
+            fromParticipantId: settleFromId,
+            toParticipantId: settleToId,
+            amountPaisa,
+            paymentMethod: settleMethod,
+            status: isOrganizer ? 'CONFIRMED' : 'REPORTED',
+            referenceNote: settleNote || undefined,
+          }),
+        });
+      },
+      onSuccess: () => {
+        setSettleAmountNpr('');
+        setSettleNote('');
+      },
+      invalidateKeys: [['trip', requestTripId], ['dashboard']],
+      fallbackErrorMessage: 'Failed to record settlement',
+    });
   };
 
   const handlePrefillSuggestion = (s: SettlementSuggestion) => {
+    if (trip.status === 'CLOSED') {
+      return;
+    }
+    setSettlementViewMode(trip.mode === 'FAMILY' ? s.mode : 'INDIVIDUAL');
     setSettleFromId(s.fromParticipantId);
     setSettleToId(s.toParticipantId);
     setSettleAmountNpr(paisaToNprString(s.amountPaisa));
@@ -267,17 +503,16 @@ export function TripDetailPage(): React.ReactElement {
     settlementId: string,
     status: 'CONFIRMED' | 'REJECTED'
   ) => {
-    setActionError(null);
-    try {
-      await apiRequest(`/trips/${trip.id}/settlements/${settlementId}/status`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status }),
-      });
-      await queryClient.invalidateQueries({ queryKey: ['trip', trip.id] });
-      await queryClient.invalidateQueries({ queryKey: ['dashboard'] });
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed to update settlement');
-    }
+    const requestTripId = trip.id;
+    await runScopedTripMutation({
+      action: () =>
+        apiRequest(`/trips/${requestTripId}/settlements/${settlementId}/status`, {
+          method: 'PATCH',
+          body: JSON.stringify({ status }),
+        }),
+      invalidateKeys: [['trip', requestTripId], ['dashboard']],
+      fallbackErrorMessage: 'Failed to update settlement',
+    });
   };
 
   const handleChecklistToggle = async (
@@ -285,35 +520,34 @@ export function TripDetailPage(): React.ReactElement {
     field: 'checked' | 'notApplicable',
     value: boolean
   ) => {
-    setActionError(null);
-    try {
-      await apiRequest(`/trips/${trip.id}/checklist`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          category,
-          [field]: value,
-          ...(field === 'checked' && value ? { notApplicable: false } : {}),
-          ...(field === 'notApplicable' && value ? { checked: false } : {}),
+    const requestTripId = trip.id;
+    await runScopedTripMutation({
+      action: () =>
+        apiRequest(`/trips/${requestTripId}/checklist`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            category,
+            [field]: value,
+            ...(field === 'checked' && value ? { notApplicable: false } : {}),
+            ...(field === 'notApplicable' && value ? { checked: false } : {}),
+          }),
         }),
-      });
-      await queryClient.invalidateQueries({ queryKey: ['trip', trip.id] });
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed to update checklist');
-    }
+      invalidateKeys: [['trip', requestTripId]],
+      fallbackErrorMessage: 'Failed to update checklist',
+    });
   };
 
   const handleCloseTrip = async () => {
-    setActionError(null);
-    try {
-      await apiRequest(`/trips/${trip.id}/close`, {
-        method: 'POST',
-        body: JSON.stringify({}),
-      });
-      await queryClient.invalidateQueries({ queryKey: ['trip', trip.id] });
-      await queryClient.invalidateQueries({ queryKey: ['dashboard'] });
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Cannot close trip yet');
-    }
+    const requestTripId = trip.id;
+    await runScopedTripMutation({
+      action: () =>
+        apiRequest(`/trips/${requestTripId}/close`, {
+          method: 'POST',
+          body: JSON.stringify({}),
+        }),
+      invalidateKeys: [['trip', requestTripId], ['dashboard']],
+      fallbackErrorMessage: 'Cannot close trip yet',
+    });
   };
 
   const myBalance = ledger.individualBalances.find(
@@ -364,14 +598,16 @@ export function TripDetailPage(): React.ReactElement {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              onClick={() => copyToClipboard(trip.inviteCode, 'Invite code copied!')}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-mono font-semibold text-slate-700"
-              title="Copy Invite Code"
-            >
-              <Copy className="w-3.5 h-3.5 text-slate-500" />
-              <span>Code: {trip.inviteCode}</span>
-            </button>
+            {isOrganizer && trip.inviteCode && (
+              <button
+                onClick={() => copyToClipboard(trip.inviteCode!, 'Invite code copied!')}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-mono font-semibold text-slate-700"
+                title="Copy Invite Code"
+              >
+                <Copy className="w-3.5 h-3.5 text-slate-500" />
+                <span>Code: {trip.inviteCode}</span>
+              </button>
+            )}
 
             <button
               onClick={() =>
@@ -530,7 +766,13 @@ export function TripDetailPage(): React.ReactElement {
                   Family-Level Aggregate Balances
                 </h2>
                 <div className="space-y-3">
-                  {ledger.familyBalances.map((fam) => (
+                  {ledger.familyBalances.map((fam) => {
+                    const designatedRepId = familyMap.get(fam.familyId)?.representativeId ?? null;
+                    const designatedRepName = designatedRepId
+                      ? participantNameMap.get(designatedRepId) ?? null
+                      : null;
+
+                    return (
                     <div
                       key={fam.familyId}
                       className="rounded-xl border border-slate-200 p-3.5 bg-slate-50/60"
@@ -541,7 +783,7 @@ export function TripDetailPage(): React.ReactElement {
                             {fam.familyName}
                           </span>
                           <span className="text-xs text-slate-500 ml-2">
-                            Rep: {fam.representativeName ?? 'Unassigned'} • {fam.memberCount} members
+                            Rep: {designatedRepName ?? 'Unassigned'} • {fam.memberCount} members
                           </span>
                         </div>
                         <span
@@ -561,7 +803,8 @@ export function TripDetailPage(): React.ReactElement {
                         <span>Share: {formatPaisaToNPR(fam.totalSharePaisa)}</span>
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -690,12 +933,14 @@ export function TripDetailPage(): React.ReactElement {
                             {formatPaisaToNPR(s.amountPaisa)}
                           </p>
                         </div>
-                        <button
-                          onClick={() => handlePrefillSuggestion(s)}
-                          className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold shrink-0"
-                        >
-                          Settle
-                        </button>
+                        {trip.status !== 'CLOSED' && (
+                          <button
+                            onClick={() => handlePrefillSuggestion(s)}
+                            className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold shrink-0"
+                          >
+                            Settle
+                          </button>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -838,7 +1083,7 @@ export function TripDetailPage(): React.ReactElement {
                 {participants.map((p) => (
                   <div
                     key={p.id}
-                    className="py-2.5 flex items-center justify-between text-xs"
+                    className="py-2.5 flex items-center justify-between gap-2 text-xs"
                   >
                     <div>
                       <span className="font-bold text-slate-900">{p.name}</span>
@@ -847,11 +1092,28 @@ export function TripDetailPage(): React.ReactElement {
                           Guest
                         </span>
                       )}
+                      {!p.isActive && (
+                        <span className="ml-1.5 px-1.5 py-0.5 rounded bg-rose-50 text-rose-600 text-[10px]">
+                          Inactive
+                        </span>
+                      )}
                       <div className="text-[11px] text-slate-500 mt-0.5">
                         Role: {p.role} • Type: {p.memberType} • Weight: {p.defaultWeight}x
                         {p.familyId && ` • ${familyNameMap.get(p.familyId) ?? 'Family'}`}
                       </div>
                     </div>
+                    {isOrganizer && p.isActive && trip.status !== 'CLOSED' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInviteParticipantId(p.id);
+                          setInviteEmail(p.email ?? '');
+                        }}
+                        className="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50 text-[11px] font-semibold text-slate-700 shrink-0"
+                      >
+                        Invite / Promote
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
@@ -861,7 +1123,7 @@ export function TripDetailPage(): React.ReactElement {
               <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-3 flex items-center gap-1.5">
                   <UserPlus className="w-4 h-4 text-blue-600" />
-                  <span>Add Guest or Linked Participant</span>
+                  <span>Add Guest Participant</span>
                 </h3>
                 <form onSubmit={handleAddParticipant} className="space-y-3">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -877,22 +1139,17 @@ export function TripDetailPage(): React.ReactElement {
                       type="email"
                       value={newParticipantEmail}
                       onChange={(e) => setNewParticipantEmail(e.target.value)}
-                      placeholder="Email (Optional — for account link)"
+                      placeholder="Email (Optional — contact info)"
                       className="rounded-xl border border-slate-300 px-3 py-2 text-xs"
                     />
                   </div>
                   <div className="grid grid-cols-3 gap-2">
-                    <select
-                      value={newParticipantRole}
-                      onChange={(e) => setNewParticipantRole(e.target.value as TripRole)}
-                      className="rounded-xl border border-slate-300 px-2.5 py-2 text-xs bg-white"
+                    <div
+                      className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs font-semibold text-slate-600 flex items-center"
+                      title="Guest participants always start as PARTICIPANT. Grant higher roles via Role Invitations."
                     >
-                      {TRIP_ROLES.map((r) => (
-                        <option key={r} value={r}>
-                          {r}
-                        </option>
-                      ))}
-                    </select>
+                      PARTICIPANT
+                    </div>
                     <select
                       value={newParticipantType}
                       onChange={(e) => setNewParticipantType(e.target.value as MemberType)}
@@ -906,14 +1163,18 @@ export function TripDetailPage(): React.ReactElement {
                     </select>
                     <input
                       type="number"
-                      step="0.25"
-                      min="0.1"
+                      step="any"
+                      min="0.01"
                       value={newParticipantWeight}
                       onChange={(e) => setNewParticipantWeight(e.target.value)}
                       placeholder="Weight (1.0)"
                       className="rounded-xl border border-slate-300 px-2.5 py-2 text-xs font-mono"
                     />
                   </div>
+                  <p className="text-[11px] text-slate-500">
+                    Guests are created as PARTICIPANT. Issue a verified-email role invitation below
+                    to grant ORGANIZER or FAMILY_REP access.
+                  </p>
                   {trip.mode === 'FAMILY' && families.length > 0 && (
                     <select
                       value={newParticipantFamilyId}
@@ -935,6 +1196,190 @@ export function TripDetailPage(): React.ReactElement {
                     Add Participant
                   </button>
                 </form>
+              </div>
+            )}
+
+            {isOrganizer && (
+              <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-4">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+                  <KeyRound className="w-4 h-4 text-blue-600" />
+                  <span>Role Invitations &amp; Verified Promotions</span>
+                </h3>
+
+                {issuedInviteSecret && (
+                  <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5 text-xs text-emerald-900 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold">
+                        Issued {issuedInviteSecret.grantedRole} invitation for{' '}
+                        {issuedInviteSecret.participantName}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setIssuedInviteSecret(null)}
+                        className="text-emerald-700 font-semibold hover:underline"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                    {issuedInviteSecret.emailSent && issuedInviteSecret.intendedEmail && (
+                      <p className="text-[11px] text-emerald-800">
+                        Verification-bound invitation email dispatched to{' '}
+                        <strong>{issuedInviteSecret.intendedEmail}</strong>.
+                      </p>
+                    )}
+                    <p className="text-[11px] text-emerald-800">
+                      This one-time invite link will not be shown again once dismissed.
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          copyToClipboard(issuedInviteSecret.claimUrl, 'Invitation link copied!')
+                        }
+                        className="px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-semibold text-[11px] inline-flex items-center gap-1"
+                      >
+                        <Copy className="w-3 h-3" />
+                        <span>Copy Invite Link</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          copyToClipboard(issuedInviteSecret.rawToken, 'Invitation token copied!')
+                        }
+                        className="px-2.5 py-1 rounded-lg border border-emerald-300 bg-white text-emerald-900 font-semibold text-[11px]"
+                      >
+                        Copy Token
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {trip.status !== 'CLOSED' && (
+                  <form onSubmit={handleIssueParticipantInvite} className="space-y-2.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <select
+                        required
+                        aria-label="Target Participant"
+                        value={inviteParticipantId}
+                        onChange={(e) => {
+                          const selected = participants.find((pt) => pt.id === e.target.value);
+                          setInviteParticipantId(e.target.value);
+                          if (selected?.email) setInviteEmail(selected.email);
+                        }}
+                        className="rounded-xl border border-slate-300 px-2.5 py-2 text-xs bg-white"
+                      >
+                        <option value="">-- Select Participant * --</option>
+                        {participants
+                          .filter((p) => p.isActive)
+                          .map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name} ({p.role}
+                              {p.userId ? '' : ' • Guest'})
+                            </option>
+                          ))}
+                      </select>
+
+                      <select
+                        aria-label="Invitation Role"
+                        value={inviteRole}
+                        onChange={(e) => setInviteRole(e.target.value as TripRole)}
+                        className="rounded-xl border border-slate-300 px-2.5 py-2 text-xs bg-white"
+                      >
+                        {TRIP_ROLES.map((r) => (
+                          <option key={r} value={r}>
+                            {r}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <input
+                        type="email"
+                        required={isPrivilegedTripRole(inviteRole)}
+                        value={inviteEmail}
+                        onChange={(e) => setInviteEmail(e.target.value)}
+                        placeholder={
+                          isPrivilegedTripRole(inviteRole)
+                            ? 'Verified Email Required *'
+                            : 'Intended Email (Optional)'
+                        }
+                        className="sm:col-span-2 rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                      />
+                      <select
+                        aria-label="Invite Expiration"
+                        value={inviteTtlHours}
+                        onChange={(e) => setInviteTtlHours(Number.parseInt(e.target.value, 10))}
+                        className="rounded-xl border border-slate-300 px-2.5 py-2 text-xs bg-white"
+                      >
+                        <option value={24}>24 hours</option>
+                        <option value={48}>48 hours</option>
+                        <option value={72}>72 hours</option>
+                        <option value={168}>7 days</option>
+                      </select>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={issuingInvite}
+                      className="w-full py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold disabled:opacity-50"
+                    >
+                      {issuingInvite ? 'Issuing Invitation...' : 'Issue Role Invitation'}
+                    </button>
+                  </form>
+                )}
+
+                <div className="pt-2 border-t border-slate-100 space-y-2">
+                  <div className="text-[11px] font-semibold text-slate-500">
+                    Invitation History ({invitesQuery.data?.invites.length ?? 0})
+                  </div>
+                  {(invitesQuery.data?.invites ?? []).length === 0 ? (
+                    <p className="text-xs text-slate-400">No role invitations issued yet.</p>
+                  ) : (
+                    <div className="divide-y divide-slate-100">
+                      {(invitesQuery.data?.invites ?? []).map((inv) => {
+                        const isExpired =
+                          !inv.usedAt &&
+                          !inv.revokedAt &&
+                          new Date(inv.expiresAt).getTime() <= Date.now();
+                        const statusLabel = inv.usedAt
+                          ? 'Redeemed'
+                          : inv.revokedAt
+                            ? 'Revoked'
+                            : isExpired
+                              ? 'Expired'
+                              : 'Pending';
+
+                        return (
+                          <div
+                            key={inv.id}
+                            className="py-2 flex items-center justify-between gap-2 text-xs"
+                          >
+                            <div>
+                              <div className="font-semibold text-slate-900">
+                                {participantNameMap.get(inv.participantId) ?? 'Participant'} →{' '}
+                                <span className="text-blue-700">{inv.grantedRole}</span>
+                              </div>
+                              <div className="text-[11px] text-slate-500">
+                                {inv.intendedEmail ?? 'Email-less claim'} • Status:{' '}
+                                <strong>{statusLabel}</strong>
+                              </div>
+                            </div>
+                            {statusLabel === 'Pending' && (
+                              <button
+                                type="button"
+                                onClick={() => void handleRevokeInvite(inv.id)}
+                                className="px-2.5 py-1 rounded-lg border border-rose-200 text-rose-700 hover:bg-rose-50 text-[11px] font-semibold shrink-0"
+                              >
+                                Revoke
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
           </div>
@@ -962,7 +1407,7 @@ export function TripDetailPage(): React.ReactElement {
                             Representative:{' '}
                             {fam.representativeId
                               ? participantNameMap.get(fam.representativeId) ?? 'Assigned'
-                              : 'Auto-assigned primary adult'}
+                              : 'Not designated'}
                           </div>
                           <div className="text-[11px] text-slate-500 mt-1">
                             Members ({members.length}): {members.map((m) => m.name).join(', ') || 'None'}
@@ -994,7 +1439,7 @@ export function TripDetailPage(): React.ReactElement {
                       className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs bg-white"
                     >
                       <option value="">-- Select Representative (Optional) --</option>
-                      {participants.map((p) => (
+                      {activeParticipants.map((p) => (
                         <option key={p.id} value={p.id}>
                           {p.name}
                         </option>
@@ -1024,7 +1469,44 @@ export function TripDetailPage(): React.ReactElement {
             <p className="text-xs text-slate-500 mb-4">
               Settlements reimburse participants directly and never modify original expense records. Only confirmed settlements reduce outstanding balances.
             </p>
+            {trip.status === 'CLOSED' ? (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs text-slate-600">
+                Trip is closed. Recording new settlements is disabled.
+              </div>
+            ) : (
             <form onSubmit={handleRecordSettlement} className="space-y-3">
+              {trip.mode === 'FAMILY' && (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Settlement Mode
+                  </label>
+                  <div className="flex rounded-xl bg-slate-100 p-1 text-xs font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => setSettlementViewMode('INDIVIDUAL')}
+                      className={`flex-1 py-1.5 rounded-lg transition-colors ${
+                        settlementViewMode === 'INDIVIDUAL'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Individual
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSettlementViewMode('FAMILY')}
+                      className={`flex-1 py-1.5 rounded-lg transition-colors ${
+                        settlementViewMode === 'FAMILY'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Family
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -1037,7 +1519,7 @@ export function TripDetailPage(): React.ReactElement {
                     className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs bg-white"
                   >
                     <option value="">Select Sender</option>
-                    {participants.map((p) => (
+                    {activeParticipants.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.name}
                       </option>
@@ -1055,7 +1537,7 @@ export function TripDetailPage(): React.ReactElement {
                     className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs bg-white"
                   >
                     <option value="">Select Receiver</option>
-                    {participants.map((p) => (
+                    {activeParticipants.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.name}
                       </option>
@@ -1117,6 +1599,7 @@ export function TripDetailPage(): React.ReactElement {
                 {isOrganizer ? 'Record & Confirm Settlement' : 'Report Settlement Payment'}
               </button>
             </form>
+            )}
           </div>
 
           <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
@@ -1130,9 +1613,36 @@ export function TripDetailPage(): React.ReactElement {
             ) : (
               <div className="space-y-2.5">
                 {settlements.map((s) => {
+                  const isActiveActor = myParticipantRecord
+                    ? myParticipantRecord.isActive === true
+                    : false;
+                  const receiverRecord = participantMap.get(s.toParticipantId);
+                  const designatedFamily =
+                    s.toFamilyId && s.toFamilyId === myParticipant.familyId
+                      ? familyMap.get(s.toFamilyId)
+                      : undefined;
+                  const isDesignatedFamilyRep =
+                    currentUser?.emailVerified === true &&
+                    Boolean(currentUser?.id && myParticipantRecord?.userId === currentUser.id) &&
+                    trip.mode === 'FAMILY' &&
+                    s.settlementMode === 'FAMILY' &&
+                    isActiveActor &&
+                    myParticipant.role === 'FAMILY_REP' &&
+                    Boolean(myParticipant.familyId) &&
+                    Boolean(s.toFamilyId) &&
+                    s.toFamilyId === myParticipant.familyId &&
+                    Boolean(designatedFamily && designatedFamily.representativeId === myParticipant.id) &&
+                    Boolean(
+                      receiverRecord &&
+                        receiverRecord.isActive === true &&
+                        receiverRecord.familyId === s.toFamilyId
+                    );
                   const canConfirm =
+                    trip.status !== 'CLOSED' &&
                     s.status === 'REPORTED' &&
-                    (isOrganizer || s.toParticipantId === myParticipant.id);
+                    (isOrganizer ||
+                      (isActiveActor && s.toParticipantId === myParticipant.id) ||
+                      isDesignatedFamilyRep);
 
                   return (
                     <div
@@ -1140,10 +1650,15 @@ export function TripDetailPage(): React.ReactElement {
                       className="p-3 rounded-xl border border-slate-200 flex items-center justify-between text-xs"
                     >
                       <div>
-                        <p className="font-semibold text-slate-900">
-                          {participantNameMap.get(s.fromParticipantId) ?? 'Sender'} →{' '}
-                          {participantNameMap.get(s.toParticipantId) ?? 'Receiver'}
-                        </p>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p className="font-semibold text-slate-900">
+                            {participantNameMap.get(s.fromParticipantId) ?? 'Sender'} →{' '}
+                            {participantNameMap.get(s.toParticipantId) ?? 'Receiver'}
+                          </p>
+                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                            {s.settlementMode}
+                          </span>
+                        </div>
                         <p className="text-[11px] text-slate-500">
                           {PAYMENT_METHOD_LABELS[s.paymentMethod] ?? s.paymentMethod} •{' '}
                           {new Date(s.settledAt).toLocaleDateString()}
@@ -1172,6 +1687,8 @@ export function TripDetailPage(): React.ReactElement {
                         {canConfirm && (
                           <div className="flex items-center gap-1">
                             <button
+                              type="button"
+                              aria-label={`Confirm settlement ${s.id}`}
                               onClick={() => void handleConfirmSettlement(s.id, 'CONFIRMED')}
                               title="Confirm Receipt"
                               className="p-1.5 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-700"
@@ -1179,6 +1696,8 @@ export function TripDetailPage(): React.ReactElement {
                               <Check className="w-4 h-4" />
                             </button>
                             <button
+                              type="button"
+                              aria-label={`Reject settlement ${s.id}`}
                               onClick={() => void handleConfirmSettlement(s.id, 'REJECTED')}
                               title="Reject"
                               className="p-1.5 rounded bg-rose-50 hover:bg-rose-100 text-rose-600"

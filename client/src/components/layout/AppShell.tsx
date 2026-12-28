@@ -1,10 +1,12 @@
-import React, { useState } from 'react';
-import { NavLink, Outlet, useNavigate } from 'react-router-dom';
+import React, { useContext, useEffect, useState } from 'react';
+import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { QueryClientContext } from '@tanstack/react-query';
 import {
   Compass,
   FolderClock,
   LayoutDashboard,
   LogOut,
+  MailWarning,
   Plus,
   RefreshCw,
   Settings,
@@ -15,23 +17,109 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { formatPaisaToNPR } from '@tripledger/shared';
-import { useAuthStore } from '../../stores/authStore.js';
+import {
+  captureAuthSessionSnapshot,
+  isSameAuthSession,
+  useAuthStore,
+  type AuthUser,
+} from '../../stores/authStore.js';
+import { clearAuthQueryCache, useAuthCacheIsolation } from '../../hooks/useAuthCacheIsolation.js';
 import { useOfflineSync } from '../../hooks/useOfflineSync.js';
 import { apiRequest } from '../../api/client.js';
 
 export function AppShell(): React.ReactElement {
   const user = useAuthStore((s) => s.user);
+  const accessToken = useAuthStore((s) => s.accessToken);
+  const sessionGeneration = useAuthStore((s) => s.sessionGeneration);
+  const updateUser = useAuthStore((s) => s.updateUser);
   const clearAuth = useAuthStore((s) => s.clearAuth);
   const navigate = useNavigate();
-  const { isOnline, isSyncing, queue, flushOfflineQueue } = useOfflineSync();
+  const queryClient = useContext(QueryClientContext);
+  const {
+    isOnline,
+    isSyncing,
+    queue,
+    legacyDiscardedCount,
+    crossTabCoordinationDegraded,
+    syncError,
+    dismissLegacyNotice,
+    dismissSyncError,
+    flushOfflineQueue,
+  } = useOfflineSync();
   const [showQueueDrawer, setShowQueueDrawer] = useState(false);
+  const location = useLocation();
+  const prevSessionGenRef = React.useRef(sessionGeneration);
+  const [showRegistrationMailNotice, setShowRegistrationMailNotice] = useState(() =>
+    Boolean(
+      location.state &&
+        typeof location.state === 'object' &&
+        (location.state as { emailVerificationSent?: unknown }).emailVerificationSent === false
+    )
+  );
+
+  useAuthCacheIsolation();
+
+  useEffect(() => {
+    setShowQueueDrawer(false);
+    if (prevSessionGenRef.current !== sessionGeneration) {
+      prevSessionGenRef.current = sessionGeneration;
+      setShowRegistrationMailNotice(false);
+    }
+  }, [sessionGeneration, user?.id]);
+
+  useEffect(() => {
+    if (
+      location.state &&
+      typeof location.state === 'object' &&
+      (location.state as { emailVerificationSent?: unknown }).emailVerificationSent === false
+    ) {
+      setShowRegistrationMailNotice(true);
+    }
+  }, [location.state]);
+
+  useEffect(() => {
+    if (!accessToken || !user?.id) return;
+    let active = true;
+    const expectedUserId = user.id;
+
+    const syncAuthProfile = () => {
+      const requestGeneration = useAuthStore.getState().sessionGeneration;
+      void apiRequest<{ user: AuthUser }>('/auth/me')
+        .then((res) => {
+          const current = useAuthStore.getState();
+          if (
+            active &&
+            current.accessToken &&
+            current.sessionGeneration === requestGeneration &&
+            current.user?.id === expectedUserId
+          ) {
+            updateUser(res.user, expectedUserId);
+          }
+        })
+        .catch(() => {
+          // Keep cached state if offline; expired sessions are cleared in apiRequest.
+        });
+    };
+
+    syncAuthProfile();
+    window.addEventListener('focus', syncAuthProfile);
+    return () => {
+      active = false;
+      window.removeEventListener('focus', syncAuthProfile);
+    };
+  }, [accessToken, user?.id, updateUser]);
 
   const handleLogout = async () => {
+    const startSession = captureAuthSessionSnapshot();
     try {
       await apiRequest('/auth/logout', { method: 'POST' });
     } catch {
       // ignore network error on logout
     }
+    if (!isSameAuthSession(startSession)) {
+      return;
+    }
+    clearAuthQueryCache(queryClient);
     clearAuth();
     navigate('/login');
   };
@@ -147,12 +235,108 @@ export function AppShell(): React.ReactElement {
             </button>
             <NavLink
               to="/settings"
+              title="Settings"
+              aria-label="Settings"
               className="p-1.5 text-slate-600 hover:text-slate-900 rounded-lg"
             >
               <Settings className="w-4 h-4" />
             </NavLink>
+            <button
+              type="button"
+              onClick={handleLogout}
+              title="Sign out"
+              aria-label="Sign out"
+              className="p-1.5 text-slate-600 hover:text-rose-600 rounded-lg transition-colors"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
           </div>
         </header>
+
+        {/* Unverified Email Notice Banner */}
+        {user && user.emailVerified === false && (
+          <div className="bg-slate-900 text-slate-100 border-b border-slate-800 px-4 py-2 flex items-center justify-between text-xs gap-2">
+            <div className="flex items-center gap-2">
+              <MailWarning className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>
+                Your email address is unverified. Verify your email to enable verified organizer and
+                email-bound invitations.
+              </span>
+            </div>
+            <NavLink
+              to="/settings"
+              className="shrink-0 font-semibold text-amber-300 hover:text-amber-200 underline"
+            >
+              Verify in Settings
+            </NavLink>
+          </div>
+        )}
+
+        {user && user.emailVerified === false && showRegistrationMailNotice && (
+          <div
+            role="status"
+            className="bg-amber-50 text-amber-900 border-b border-amber-200 px-4 py-2 flex items-center justify-between text-xs gap-2"
+          >
+            <span>
+              Your account was created and you are signed in, but the verification email could not be
+              sent right now. You can continue using TripLedger and resend verification from
+              Settings.
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowRegistrationMailNotice(false)}
+              className="shrink-0 font-semibold text-amber-800 hover:text-amber-950 underline"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {/* Notice for safely discarded legacy unattributed offline items */}
+        {legacyDiscardedCount > 0 && (
+          <div
+            role="status"
+            className="bg-slate-800 text-slate-100 border-b border-slate-700 px-4 py-2 flex items-center justify-between text-xs gap-2"
+          >
+            <span>
+              {legacyDiscardedCount} legacy unattributed offline expense item(s) could not be
+              verified to an account and were discarded without submission.
+            </span>
+            <button
+              type="button"
+              onClick={dismissLegacyNotice}
+              className="shrink-0 font-semibold text-amber-300 hover:text-amber-200 underline"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {/* Cross-tab sync lock or queue coordination error banner */}
+        {syncError && (
+          <div
+            role="alert"
+            className="bg-rose-50 border-b border-rose-200 px-4 py-2 flex items-center justify-between text-xs text-rose-800 gap-2"
+          >
+            <span>{syncError}</span>
+            <button
+              type="button"
+              onClick={dismissSyncError}
+              className="shrink-0 font-semibold text-rose-700 hover:text-rose-900 underline"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {crossTabCoordinationDegraded && !syncError && queue.length > 0 && (
+          <div
+            role="status"
+            className="bg-amber-50 border-b border-amber-200 px-4 py-1.5 text-[11px] text-amber-800"
+          >
+            Browser cross-tab lock failed; queued changes are serialized in this tab only—avoid simultaneous edits in other tabs.
+          </div>
+        )}
 
         {/* Offline Queue Banner if items are waiting */}
         {(!isOnline || queue.length > 0) && (
